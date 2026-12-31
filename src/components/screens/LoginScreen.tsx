@@ -16,6 +16,7 @@ import {
   type RestaurantInfo,
   type ThemeMode,
 } from '../../types/pos';
+import type { LicenseStatus } from '../../utils/licenseParser';
 import { BACKDROP_DARK_URL, BACKDROP_LIGHT_URL } from '../../data/seedData';
 import { formatDateOnly, formatTimeOnly } from '../../utils/format';
 
@@ -23,8 +24,16 @@ interface LoginScreenProps {
   restaurant: RestaurantInfo;
   cashiers: Cashier[];
   theme: ThemeMode;
+  dbMode: 'supabase' | 'local';
+  license?: LicenseStatus | null;
+  connectionError?: string | null;
   onToggleTheme: () => void;
-  onAuthenticate: (identifier: string, pin: string) => { cashier?: Cashier; error?: string };
+  onAuthenticate: (
+    identifier: string,
+    pin: string
+  ) =>
+    | { cashier?: Cashier; error?: string }
+    | Promise<{ cashier?: Cashier; error?: string }>;
   onLoginSuccess: (cashier: Cashier) => void;
 }
 
@@ -32,15 +41,20 @@ export function LoginScreen({
   restaurant,
   cashiers,
   theme,
+  dbMode,
+  license,
+  connectionError,
   onToggleTheme,
   onAuthenticate,
   onLoginSuccess,
 }: LoginScreenProps) {
-  const activeCashiers = cashiers.filter((c) => c.active);
-  const [identifier, setIdentifier] = useState(activeCashiers[0]?.username || '');
+  const isSupabase = dbMode === 'supabase';
+  const activeCashiers = isSupabase ? [] : cashiers.filter((c) => c.active);
+  const [identifier, setIdentifier] = useState(isSupabase ? '' : activeCashiers[0]?.username || '');
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [nowIso, setNowIso] = useState(() => new Date().toISOString());
 
   useEffect(() => {
@@ -48,15 +62,21 @@ export function LoginScreen({
     return () => clearInterval(id);
   }, []);
 
-  const handleSubmit = (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (submitting) return;
     setError('');
-    const res = onAuthenticate(identifier, pin);
-    if (res.error || !res.cashier) {
-      setError(res.error || 'تعذر تسجيل الدخول.');
-      return;
+    setSubmitting(true);
+    try {
+      const res = await onAuthenticate(identifier, pin);
+      if (res.error || !res.cashier) {
+        setError(res.error || 'تعذر تسجيل الدخول.');
+        return;
+      }
+      onLoginSuccess(res.cashier);
+    } finally {
+      setSubmitting(false);
     }
-    onLoginSuccess(res.cashier);
   };
 
   const handleSelectCashier = (c: Cashier) => {
@@ -138,66 +158,88 @@ export function LoginScreen({
               </div>
             </div>
 
-            <div className="space-y-2.5">
-              <div className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
-                اختر حساب الكاشير النشط
+            {connectionError && (
+              <div className="flex items-center gap-2 p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-700 dark:text-red-300 text-xs font-semibold">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{connectionError}</span>
               </div>
-              <div className="space-y-2 max-h-[260px] overflow-y-auto pl-0.5">
-                {activeCashiers.map((c) => {
-                  const selected =
-                    identifier.trim().toLowerCase() === c.username.toLowerCase() ||
-                    identifier.trim().toLowerCase() === c.code.toLowerCase();
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => handleSelectCashier(c)}
-                      className={`w-full flex items-center justify-between gap-3 p-3 rounded-xl border text-right transition-all cursor-pointer ${
-                        selected
-                          ? 'border-amber-600 dark:border-amber-500 bg-amber-600/10 dark:bg-amber-500/12 text-zinc-950 dark:text-white'
-                          : 'border-zinc-200 dark:border-[#242934] bg-white dark:bg-[#161922] text-zinc-800 dark:text-zinc-200 hover:border-amber-600/50'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span
-                          className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+            )}
+
+            {license?.valid && license.daysRemaining <= 15 && (
+              <div className="flex items-center gap-2 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-semibold">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{license.message}</span>
+              </div>
+            )}
+
+            {!isSupabase ? (
+              <>
+                <div className="space-y-2.5">
+                  <div className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
+                    اختر حساب الكاشير النشط
+                  </div>
+                  <div className="space-y-2 max-h-[260px] overflow-y-auto pl-0.5">
+                    {activeCashiers.map((c) => {
+                      const selected =
+                        identifier.trim().toLowerCase() === c.username.toLowerCase() ||
+                        identifier.trim().toLowerCase() === c.code.toLowerCase();
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => handleSelectCashier(c)}
+                          className={`w-full flex items-center justify-between gap-3 p-3 rounded-xl border text-right transition-all cursor-pointer ${
                             selected
-                              ? 'bg-amber-700 dark:bg-amber-600 text-white'
-                              : 'bg-zinc-100 dark:bg-[#202530] text-zinc-600 dark:text-zinc-300'
+                              ? 'border-amber-600 dark:border-amber-500 bg-amber-600/10 dark:bg-amber-500/12 text-zinc-950 dark:text-white'
+                              : 'border-zinc-200 dark:border-[#242934] bg-white dark:bg-[#161922] text-zinc-800 dark:text-zinc-200 hover:border-amber-600/50'
                           }`}
                         >
-                          <UserRound className="w-4 h-4" />
-                        </span>
-                        <div className="min-w-0">
-                          <div className="text-sm font-bold truncate">{c.name}</div>
-                          <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                            {ROLE_LABELS[c.role]} · <span className="font-mono">{c.code}</span>
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span
+                              className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                                selected
+                                  ? 'bg-amber-700 dark:bg-amber-600 text-white'
+                                  : 'bg-zinc-100 dark:bg-[#202530] text-zinc-600 dark:text-zinc-300'
+                              }`}
+                            >
+                              <UserRound className="w-4 h-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold truncate">{c.name}</div>
+                              <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                                {ROLE_LABELS[c.role]} · <span className="font-mono">{c.code}</span>
+                              </div>
+                            </div>
                           </div>
-                        </div>
-                      </div>
-                      <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 shrink-0">
-                        {c.username}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+                          <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 shrink-0">
+                            {c.username}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
-            <div className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed pt-2 border-t border-zinc-200 dark:border-[#242934]">
-              بيانات تجريبية سريعة — مدير:{' '}
-              <span className="font-mono font-semibold text-zinc-700 dark:text-zinc-300">
-                1234
-              </span>{' '}
-              · مشرف:{' '}
-              <span className="font-mono font-semibold text-zinc-700 dark:text-zinc-300">
-                2222
-              </span>{' '}
-              · كاشير:{' '}
-              <span className="font-mono font-semibold text-zinc-700 dark:text-zinc-300">
-                3333
-              </span>
-            </div>
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed pt-2 border-t border-zinc-200 dark:border-[#242934]">
+                  بيانات تجريبية سريعة — مدير:{' '}
+                  <span className="font-mono font-semibold text-zinc-700 dark:text-zinc-300">
+                    1234
+                  </span>{' '}
+                  · مشرف:{' '}
+                  <span className="font-mono font-semibold text-zinc-700 dark:text-zinc-300">
+                    2222
+                  </span>{' '}
+                  · كاشير:{' '}
+                  <span className="font-mono font-semibold text-zinc-700 dark:text-zinc-300">
+                    3333
+                  </span>
+                </div>
+              </>
+            ) : (
+              <div className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed pt-2 border-t border-zinc-200 dark:border-[#242934]">
+                أدخل اسم المستخدم أو كود الكاشير والرقم السري للتحقق الآمن عبر قاعدة بيانات Supabase.
+              </div>
+            )}
           </div>
 
           {/* End Panel: Login Form & Tactile PIN Pad */}
@@ -308,18 +350,26 @@ export function LoginScreen({
 
             <button
               type="submit"
-              className="w-full h-12 inline-flex items-center justify-center gap-2 rounded-xl bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-bold shadow-sm transition-colors cursor-pointer"
+              disabled={submitting}
+              className="w-full h-12 inline-flex items-center justify-center gap-2 rounded-xl bg-amber-700 hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500 text-white text-sm font-bold shadow-sm disabled:opacity-60 transition-colors cursor-pointer"
             >
               <LogIn className="w-4 h-4" />
-              <span>دخول إلى شاشة الكاشير</span>
+              <span>{submitting ? 'جاري التحقق...' : 'دخول إلى شاشة الكاشير'}</span>
             </button>
           </form>
         </div>
       </div>
 
       {/* Quiet Footer */}
-      <div className="relative z-10 text-center pb-4 text-[11px] text-zinc-500 dark:text-zinc-400">
-        {restaurant.name} · {restaurant.address} · هاتف: {restaurant.phone}
+      <div className="relative z-10 text-center pb-4 text-[11px] text-zinc-500 dark:text-zinc-400 space-y-0.5">
+        <div>
+          {restaurant.name} · {restaurant.address} · هاتف: {restaurant.phone}
+        </div>
+        {license?.expiresAt && (
+          <div className="font-mono tabular-nums">
+            صلاحية البرنامج حتى: {license.expiresAt}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -28,7 +28,7 @@ interface ItemsScreenProps {
     categoryId: string;
     price: number;
     active: boolean;
-  }) => { item?: Item; error?: string };
+  }) => { item?: Item; error?: string } | Promise<{ item?: Item; error?: string }>;
   onUpdateItem: (
     id: string,
     payload: {
@@ -38,8 +38,8 @@ interface ItemsScreenProps {
       price: number;
       active: boolean;
     }
-  ) => { error?: string };
-  onDeleteItem: (id: string) => void;
+  ) => { error?: string } | Promise<{ error?: string }>;
+  onDeleteItem: (id: string) => void | Promise<void>;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -129,7 +129,7 @@ export function ItemsScreen({
     setActive(item.active);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!canManage) {
       onNotify('error', 'ليس لديك صلاحية إضافة أصناف جديدة.');
       return;
@@ -139,7 +139,7 @@ export function ItemsScreen({
       onNotify('error', 'يرجى إدخال سعر بيع صحيح.');
       return;
     }
-    const res = onSaveItem({ name, categoryId, price: parsedPrice, active });
+    const res = await onSaveItem({ name, categoryId, price: parsedPrice, active });
     if (res.error) {
       onNotify('error', res.error);
       return;
@@ -148,7 +148,7 @@ export function ItemsScreen({
     handleNew();
   };
 
-  const handleUpdate = () => {
+  const handleUpdate = async () => {
     if (!canManage) {
       onNotify('error', 'ليس لديك صلاحية تعديل الأصناف.');
       return;
@@ -162,7 +162,7 @@ export function ItemsScreen({
       onNotify('error', 'يرجى إدخال سعر بيع صحيح.');
       return;
     }
-    const res = onUpdateItem(selectedId, { code, name, categoryId, price: parsedPrice, active });
+    const res = await onUpdateItem(selectedId, { code, name, categoryId, price: parsedPrice, active });
     if (res.error) {
       onNotify('error', res.error);
       return;

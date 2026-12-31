@@ -38,7 +38,7 @@ interface CategoriesScreenProps {
     iconName: string;
     imageUrl?: string;
     active: boolean;
-  }) => { category?: Category; error?: string };
+  }) => { category?: Category; error?: string } | Promise<{ category?: Category; error?: string }>;
   onUpdateCategory: (
     id: string,
     payload: {
@@ -47,8 +47,8 @@ interface CategoriesScreenProps {
       imageUrl?: string;
       active: boolean;
     }
-  ) => { error?: string };
-  onDeleteCategory: (id: string) => { error?: string };
+  ) => { error?: string } | Promise<{ error?: string }>;
+  onDeleteCategory: (id: string) => { error?: string } | Promise<{ error?: string }>;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -189,12 +189,12 @@ export function CategoriesScreen({
     setActive(cat.active);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!canManage) {
       onNotify('error', 'ليس لديك صلاحية إضافة تصنيفات جديدة.');
       return;
     }
-    const res = onSaveCategory({
+    const res = await onSaveCategory({
       name,
       iconName,
       imageUrl: imageUrl || undefined,
@@ -208,7 +208,7 @@ export function CategoriesScreen({
     handleNew();
   };
 
-  const handleUpdate = () => {
+  const handleUpdate = async () => {
     if (!canManage) {
       onNotify('error', 'ليس لديك صلاحية تعديل التصنيفات.');
       return;
@@ -217,7 +217,7 @@ export function CategoriesScreen({
       onNotify('info', 'اختر تصنيفاً من الجدول أولاً لتعديله.');
       return;
     }
-    const res = onUpdateCategory(selectedId, {
+    const res = await onUpdateCategory(selectedId, {
       name,
       iconName,
       imageUrl: imageUrl || undefined,
@@ -607,9 +607,9 @@ export function CategoriesScreen({
         cancelLabel="تراجع"
         destructive
         onCancel={() => setDeleteTarget(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (deleteTarget) {
-            const res = onDeleteCategory(deleteTarget.id);
+            const res = await onDeleteCategory(deleteTarget.id);
             if (res.error) {
               onNotify('error', res.error);
             } else {

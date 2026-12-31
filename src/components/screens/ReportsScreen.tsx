@@ -63,9 +63,13 @@ interface ReportsScreenProps {
     type: 'cash_in' | 'cash_out',
     amount: number,
     description: string
-  ) => { error?: string };
-  onOpenShift: (openingFloat: number, notes: string) => { error?: string };
-  onCloseShift: (shiftId: string, countedCash: number, notes: string) => { error?: string };
+  ) => { error?: string } | Promise<{ error?: string }>;
+  onOpenShift: (openingFloat: number, notes: string) => { error?: string } | Promise<{ error?: string }>;
+  onCloseShift: (
+    shiftId: string,
+    countedCash: number,
+    notes: string
+  ) => { error?: string } | Promise<{ error?: string }>;
   onPreviewSale: (inv: SalesInvoice) => void;
   onPreviewReturn: (ret: ReturnInvoice) => void;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
@@ -249,14 +253,14 @@ export function ReportsScreen({
     return docs.sort((a, b) => b.date.localeCompare(a.date));
   }, [filteredSales, filteredReturns]);
 
-  const handleManualCashSubmit = (e: React.FormEvent) => {
+  const handleManualCashSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const amt = parseFloat(cashAdjAmount);
     if (!Number.isFinite(amt) || amt <= 0) {
       onNotify('error', 'يرجى إدخال مبلغ صحيح.');
       return;
     }
-    const res = onAddCashMovement(cashAdjType, amt, cashAdjDesc);
+    const res = await onAddCashMovement(cashAdjType, amt, cashAdjDesc);
     if (res.error) {
       onNotify('error', res.error);
       return;
@@ -266,10 +270,10 @@ export function ReportsScreen({
     setCashAdjDesc('');
   };
 
-  const handleOpenShiftSubmit = (e: React.FormEvent) => {
+  const handleOpenShiftSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const val = parseFloat(openingFloatInput);
-    const res = onOpenShift(Number.isFinite(val) ? val : 0, openingNotes);
+    const res = await onOpenShift(Number.isFinite(val) ? val : 0, openingNotes);
     if (res.error) {
       onNotify('error', res.error);
       return;
@@ -278,7 +282,7 @@ export function ReportsScreen({
     setOpeningNotes('');
   };
 
-  const handleCloseShiftSubmit = (e: React.FormEvent) => {
+  const handleCloseShiftSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeShift) return;
     const val = parseFloat(countedCashInput);
@@ -286,7 +290,7 @@ export function ReportsScreen({
       onNotify('error', 'يرجى إدخال النقدية الفعلية في الدرج.');
       return;
     }
-    const res = onCloseShift(activeShift.id, val, closingNotes);
+    const res = await onCloseShift(activeShift.id, val, closingNotes);
     if (res.error) {
       onNotify('error', res.error);
       return;

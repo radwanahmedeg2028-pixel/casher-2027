@@ -15,6 +15,7 @@ interface CashiersScreenProps {
   cashiers: Cashier[];
   activeCashierId: string;
   nextCode: string;
+  isSupabaseMode?: boolean;
   onSaveCashier: (payload: {
     code?: string;
     name: string;
@@ -23,12 +24,12 @@ interface CashiersScreenProps {
     role: CashierRole;
     assignedShift: string;
     active: boolean;
-  }) => { cashier?: Cashier; error?: string };
+  }) => { cashier?: Cashier; error?: string } | Promise<{ cashier?: Cashier; error?: string }>;
   onUpdateCashier: (
     id: string,
     payload: Partial<Omit<Cashier, 'id' | 'createdAt'>>
-  ) => { error?: string };
-  onSwitchActiveCashier: (cashierId: string) => void;
+  ) => { error?: string } | Promise<{ error?: string }>;
+  onSwitchActiveCashier: (cashierId: string, pin?: string) => void | { error?: string } | Promise<{ error?: string }>;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
@@ -36,6 +37,7 @@ export function CashiersScreen({
   cashiers,
   activeCashierId,
   nextCode,
+  isSupabaseMode = false,
   onSaveCashier,
   onUpdateCashier,
   onSwitchActiveCashier,
@@ -76,8 +78,8 @@ export function CashiersScreen({
     setActive(c.active);
   };
 
-  const handleSave = () => {
-    const res = onSaveCashier({
+  const handleSave = async () => {
+    const res = await onSaveCashier({
       name,
       username,
       pin,
@@ -93,20 +95,21 @@ export function CashiersScreen({
     handleNew();
   };
 
-  const handleUpdate = () => {
+  const handleUpdate = async () => {
     if (!selectedId) {
       onNotify('info', 'اختر حساب كاشير من الجدول لتعديله.');
       return;
     }
-    const res = onUpdateCashier(selectedId, {
+    const payload: Partial<Omit<Cashier, 'id' | 'createdAt'>> = {
       code,
       name,
       username,
-      pin,
       role,
       assignedShift,
       active,
-    });
+    };
+    if (pin.trim()) payload.pin = pin.trim();
+    const res = await onUpdateCashier(selectedId, payload);
     if (res.error) {
       onNotify('error', res.error);
       return;
@@ -114,23 +117,35 @@ export function CashiersScreen({
     onNotify('success', `تم تحديث بيانات الكاشير "${name}".`);
   };
 
-  const handleToggleStatus = (c: Cashier) => {
+  const handleToggleStatus = async (c: Cashier) => {
     if (c.id === activeCashierId && c.active) {
       onNotify('error', 'لا يمكن إيقاف حساب الكاشير النشط حالياً.');
       return;
     }
-    onUpdateCashier(c.id, { active: !c.active });
+    const res = await onUpdateCashier(c.id, { active: !c.active });
+    if (res.error) {
+      onNotify('error', res.error);
+      return;
+    }
     onNotify('info', !c.active ? `تم تفعيل حساب ${c.name}.` : `تم إيقاف حساب ${c.name}.`);
   };
 
-  const handleConfirmSwitch = (e: React.FormEvent) => {
+  const handleConfirmSwitch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pinModalTarget) return;
-    if (pinInput.trim() !== pinModalTarget.pin) {
-      setPinError('رمز الدخول (PIN) غير صحيح.');
-      return;
+    if (isSupabaseMode) {
+      const res = await onSwitchActiveCashier(pinModalTarget.id, pinInput.trim());
+      if (res && 'error' in res && res.error) {
+        setPinError(res.error);
+        return;
+      }
+    } else {
+      if (pinInput.trim() !== pinModalTarget.pin) {
+        setPinError('رمز الدخول (PIN) غير صحيح.');
+        return;
+      }
+      onSwitchActiveCashier(pinModalTarget.id);
     }
-    onSwitchActiveCashier(pinModalTarget.id);
     onNotify('success', `تم التبديل إلى الكاشير: ${pinModalTarget.name}.`);
     setPinModalTarget(null);
     setPinInput('');
@@ -396,7 +411,15 @@ export function CashiersScreen({
             </div>
             <div className="p-5 space-y-3">
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                أدخل رمز الدخول (PIN) الخاص بالحساب ({ROLE_LABELS[pinModalTarget.role]}). الرمز التجريبي لهذا الحساب: <span className="font-mono font-bold text-zinc-800 dark:text-zinc-200">{pinModalTarget.pin}</span>
+                أدخل رمز الدخول (PIN) الخاص بالحساب ({ROLE_LABELS[pinModalTarget.role]})
+                {!isSupabaseMode && (
+                  <>
+                    . الرمز التجريبي:{' '}
+                    <span className="font-mono font-bold text-zinc-800 dark:text-zinc-200">
+                      {pinModalTarget.pin}
+                    </span>
+                  </>
+                )}
               </p>
               <input
                 type="password"

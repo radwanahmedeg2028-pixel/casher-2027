@@ -58,7 +58,9 @@ interface SalesScreenProps {
     paymentMethod: PaymentMethod;
     cashPaidInput: number;
     cardPaidInput: number;
-  }) => { invoice?: SalesInvoice; error?: string };
+  }) =>
+    | { invoice?: SalesInvoice; error?: string }
+    | Promise<{ invoice?: SalesInvoice; error?: string }>;
   onPreviewInvoice: (invoice: SalesInvoice) => void;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
@@ -253,7 +255,7 @@ export function SalesScreen({
     setCustomerName('');
   };
 
-  const handleCheckout = () => {
+  const handleCheckout = async () => {
     if (!activeShift) {
       onNotify('error', 'لا توجد وردية مفتوحة. افتح وردية من قسم التقارير > الوردية.');
       return;
@@ -266,7 +268,7 @@ export function SalesScreen({
       paymentMethod === 'cash' && cashPaidInput.trim() === ''
         ? totals.total
         : numericCash;
-    const res = onCompleteSale({
+    const res = await onCompleteSale({
       orderType,
       tableNumber: orderType === 'dine_in' ? tableNumber : undefined,
       customerName: orderType !== 'dine_in' ? customerName : undefined,

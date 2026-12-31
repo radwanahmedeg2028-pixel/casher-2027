@@ -29,7 +29,9 @@ interface ReturnsScreenProps {
     lines: ReturnLine[];
     refundMethod: 'cash' | 'card';
     reason: string;
-  }) => { returnInvoice?: ReturnInvoice; error?: string };
+  }) =>
+    | { returnInvoice?: ReturnInvoice; error?: string }
+    | Promise<{ returnInvoice?: ReturnInvoice; error?: string }>;
   onPreviewReturn: (ret: ReturnInvoice) => void;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
@@ -105,7 +107,7 @@ export function ReturnsScreen({
     setReturnQuantities(next);
   };
 
-  const handleSubmitReturn = () => {
+  const handleSubmitReturn = async () => {
     if (!canCreateReturn) {
       onNotify('error', 'ليس لديك صلاحية تنفيذ فواتير المرتجع.');
       return;
@@ -127,7 +129,7 @@ export function ReturnsScreen({
       onNotify('error', 'يرجى كتابة سبب المرتجع.');
       return;
     }
-    const res = onCreateReturn({
+    const res = await onCreateReturn({
       originalInvoice: selectedInvoice,
       lines: chosen,
       refundMethod,

@@ -35,8 +35,11 @@ import {
 } from './types/pos';
 import { BACKDROP_DARK_URL, BACKDROP_LIGHT_URL } from './data/seedData';
 import { posService } from './services/posService';
+import { setAuthToken, setOnLicenseInvalid, supabaseApi } from './services/supabaseApi';
+import type { LicenseStatus } from './utils/licenseParser';
 import { formatDateOnly, formatTimeOnly } from './utils/format';
 import { LoginScreen } from './components/screens/LoginScreen';
+import { LicenseExpiredScreen } from './components/screens/LicenseExpiredScreen';
 import { CategoriesScreen } from './components/screens/CategoriesScreen';
 import { ItemsScreen } from './components/screens/ItemsScreen';
 import { SalesScreen } from './components/screens/SalesScreen';
@@ -50,6 +53,9 @@ import { Toast, type ToastMessage } from './components/Toast';
 
 export default function App() {
   const [db, setDb] = useState<PosDatabase>(() => posService.loadDatabase());
+  const [dbMode, setDbMode] = useState<'supabase' | 'local'>('local');
+  const [license, setLicense] = useState<LicenseStatus | null>(null);
+  const [serverConnectionError, setServerConnectionError] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() => posService.getTheme());
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<NavTab>('sales');
@@ -62,6 +68,45 @@ export default function App() {
   const [previewReturn, setPreviewReturn] = useState<ReturnInvoice | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [nowIso, setNowIso] = useState(() => new Date().toISOString());
+
+  const fetchServerStatus = useCallback(async () => {
+    const res = await supabaseApi.getStatus();
+    if (res.data?.license) {
+      setLicense(res.data.license);
+      if (!res.data.license.valid) {
+        setAuthToken(null);
+        setIsAuthenticated(false);
+      }
+    }
+    if (res.data?.configured && res.data.mode === 'supabase') {
+      setDbMode('supabase');
+      setServerConnectionError(null);
+      if (res.data.restaurant) {
+        setDb((prev) => ({ ...prev, restaurant: res.data!.restaurant! }));
+      }
+    } else if (res.error && res.status === 503) {
+      setDbMode('supabase');
+      setServerConnectionError(res.error);
+    } else if (res.status !== 0) {
+      setDbMode('local');
+      setServerConnectionError(null);
+    }
+  }, []);
+
+  // Check server DB mode & license.txt validity on boot and every 5 minutes
+  useEffect(() => {
+    setOnLicenseInvalid((invalidLicense) => {
+      setLicense(invalidLicense);
+      setAuthToken(null);
+      setIsAuthenticated(false);
+    });
+    fetchServerStatus();
+    const id = setInterval(fetchServerStatus, 5 * 60 * 1000);
+    return () => {
+      clearInterval(id);
+      setOnLicenseInvalid(null);
+    };
+  }, [fetchServerStatus]);
 
   // Sync Tailwind v4 `.dark` class on <html>
   useEffect(() => {
@@ -144,9 +189,27 @@ export default function App() {
     { id: 'sales', label: 'المبيعات', allowed: permissions.report_sales },
   ];
 
-  const handleExportBackup = () => {
-    const { db: updated, snapshot } = posService.createBackupSnapshot(db);
-    setDb(updated);
+  const handleExportBackup = async () => {
+    const snapshot = {
+      app: 'كاشير الرضوان للمطاعم',
+      exportedAt: new Date().toISOString(),
+      schemaVersion: 1,
+      data: db,
+    };
+
+    if (dbMode === 'supabase') {
+      const res = await supabaseApi.recordBackupLog();
+      if (res.data?.db) {
+        setDb(res.data.db);
+      } else if (res.error) {
+        notify('error', res.error);
+        return;
+      }
+    } else {
+      const { db: updated } = posService.createBackupSnapshot(db);
+      setDb(updated);
+    }
+
     const json = JSON.stringify(snapshot, null, 2);
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -162,6 +225,12 @@ export default function App() {
   };
 
   const handleRestoreBackup = (rawJson: string) => {
+    if (dbMode === 'supabase') {
+      return {
+        error:
+          'عند الاتصال بقاعدة بيانات Supabase، تتم الاستعادة مباشرة من لوحة تحكم Supabase (Database Backups / SQL Editor) حفاظاً على سلامة البيانات.',
+      };
+    }
     const res = posService.validateAndRestoreSnapshot(rawJson);
     if (res.error || !res.db) return { error: res.error || 'تعذر استعادة النسخة الاحتياطية.' };
     setDb(res.db);
@@ -170,6 +239,13 @@ export default function App() {
   };
 
   const handleResetSeed = () => {
+    if (dbMode === 'supabase') {
+      notify(
+        'info',
+        'إعادة تحميل البيانات التجريبية متاحة فقط في الوضع المحلي. في Supabase يمكنك إدارة البيانات من لوحة التحكم.'
+      );
+      return;
+    }
     const fresh = posService.resetToSeed();
     setDb(fresh);
     notify('info', 'تمت إعادة تحميل البيانات التجريبية الافتراضية للمطعم.');
@@ -179,17 +255,49 @@ export default function App() {
 
   const activeScreenAllowed = navItems.find((n) => n.id === activeTab)?.allowed ?? false;
 
+  if (license && !license.valid) {
+    return (
+      <>
+        <LicenseExpiredScreen
+          license={license}
+          restaurant={db.restaurant}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onRecheck={fetchServerStatus}
+        />
+        <Toast toast={toast} onDismiss={() => setToast(null)} />
+      </>
+    );
+  }
+
   if (!isAuthenticated) {
     return (
       <>
         <LoginScreen
+          key={dbMode}
           restaurant={db.restaurant}
           cashiers={db.cashiers}
           theme={theme}
+          dbMode={dbMode}
+          license={license}
+          connectionError={serverConnectionError}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-          onAuthenticate={(identifier, pin) => posService.authenticateCashier(db, identifier, pin)}
+          onAuthenticate={async (identifier, pin) => {
+            if (dbMode === 'supabase') {
+              const res = await supabaseApi.login(identifier, pin);
+              if (res.error || !res.data) {
+                return { error: res.error || 'تعذر تسجيل الدخول.' };
+              }
+              setAuthToken(res.data.token);
+              setDb(res.data.db);
+              return { cashier: res.data.cashier };
+            }
+            return posService.authenticateCashier(db, identifier, pin);
+          }}
           onLoginSuccess={(cashier) => {
-            setDb(posService.setActiveCashier(db, cashier.id));
+            if (dbMode === 'local') {
+              setDb(posService.setActiveCashier(db, cashier.id));
+            }
             setIsAuthenticated(true);
             setActiveTab('sales');
             notify('success', `مرحباً ${cashier.name} — تم تسجيل الدخول بنجاح.`);
@@ -337,6 +445,17 @@ export default function App() {
           <div className="font-mono tabular-nums">
             {formatDateOnly(nowIso)} · {formatTimeOnly(nowIso)}
           </div>
+          {license?.expiresAt && (
+            <div
+              className={`font-mono tabular-nums pt-1 border-t border-zinc-200/70 dark:border-[#242934] ${
+                license.daysRemaining <= 15
+                  ? 'text-amber-700 dark:text-amber-400 font-bold'
+                  : 'text-zinc-500 dark:text-zinc-400'
+              }`}
+            >
+              صالح حتى: {license.expiresAt} ({license.daysRemaining} يوم)
+            </div>
+          )}
         </div>
       </aside>
 
@@ -398,6 +517,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                setAuthToken(null);
                 setIsAuthenticated(false);
                 notify('info', 'تم تسجيل الخروج بنجاح.');
               }}
@@ -432,17 +552,45 @@ export default function App() {
                   nextCode={posService.getNextCategoryCode(db)}
                   canManage={permissions.action_manage_categories}
                   canPrintExport={permissions.action_print_export}
-                  onSaveCategory={(payload) => {
+                  onSaveCategory={async (payload) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.createCategory({
+                        name: payload.name,
+                        iconName: payload.iconName,
+                        imageUrl: payload.imageUrl,
+                        active: payload.active,
+                      });
+                      if (res.error || !res.data) return { error: res.error || 'تعذر حفظ التصنيف.' };
+                      setDb(res.data.db);
+                      return { category: res.data.category };
+                    }
                     const res = posService.saveCategory(db, payload);
                     if (!res.error) setDb(res.db);
                     return { category: res.category, error: res.error };
                   }}
-                  onUpdateCategory={(id, payload) => {
+                  onUpdateCategory={async (id, payload) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.updateCategory(id, {
+                        name: payload.name,
+                        iconName: payload.iconName,
+                        imageUrl: payload.imageUrl,
+                        active: payload.active,
+                      });
+                      if (res.error || !res.data) return { error: res.error || 'تعذر تعديل التصنيف.' };
+                      setDb(res.data.db);
+                      return {};
+                    }
                     const res = posService.updateCategory(db, id, payload);
                     if (!res.error) setDb(res.db);
                     return { error: res.error };
                   }}
-                  onDeleteCategory={(id) => {
+                  onDeleteCategory={async (id) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.deleteCategory(id);
+                      if (res.error || !res.data) return { error: res.error || 'تعذر حذف التصنيف.' };
+                      setDb(res.data.db);
+                      return {};
+                    }
                     const res = posService.deleteCategory(db, id);
                     if (!res.error) setDb(res.db);
                     return { error: res.error };
@@ -459,17 +607,48 @@ export default function App() {
                   nextCode={posService.getNextItemCode(db)}
                   canManage={permissions.action_manage_items}
                   canPrintExport={permissions.action_print_export}
-                  onSaveItem={(payload) => {
+                  onSaveItem={async (payload) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.createItem({
+                        name: payload.name,
+                        categoryId: payload.categoryId,
+                        price: payload.price,
+                        active: payload.active,
+                      });
+                      if (res.error || !res.data) return { error: res.error || 'تعذر حفظ الصنف.' };
+                      setDb(res.data.db);
+                      return { item: res.data.item };
+                    }
                     const res = posService.saveItem(db, payload);
                     if (!res.error) setDb(res.db);
                     return { item: res.item, error: res.error };
                   }}
-                  onUpdateItem={(id, payload) => {
+                  onUpdateItem={async (id, payload) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.updateItem(id, {
+                        name: payload.name,
+                        categoryId: payload.categoryId,
+                        price: payload.price,
+                        active: payload.active,
+                      });
+                      if (res.error || !res.data) return { error: res.error || 'تعذر تعديل الصنف.' };
+                      setDb(res.data.db);
+                      return {};
+                    }
                     const res = posService.updateItem(db, id, payload);
                     if (!res.error) setDb(res.db);
                     return { error: res.error };
                   }}
-                  onDeleteItem={(id) => {
+                  onDeleteItem={async (id) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.deleteItem(id);
+                      if (res.error || !res.data) {
+                        notify('error', res.error || 'تعذر حذف الصنف.');
+                        return;
+                      }
+                      setDb(res.data.db);
+                      return;
+                    }
                     setDb(posService.deleteItem(db, id));
                   }}
                   onNotify={notify}
@@ -485,7 +664,15 @@ export default function App() {
                   recentInvoices={db.invoices}
                   canDiscount={permissions.action_discount}
                   canVoidItem={permissions.action_void_item}
-                  onCompleteSale={(params) => {
+                  onCompleteSale={async (params) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.createInvoice(params);
+                      if (res.error || !res.data) {
+                        return { error: res.error || 'تعذر إصدار الفاتورة.' };
+                      }
+                      setDb(res.data.db);
+                      return { invoice: res.data.invoice };
+                    }
                     const res = posService.createInvoice(db, {
                       cashier: activeCashier,
                       ...params,
@@ -511,7 +698,20 @@ export default function App() {
                   getPreviouslyReturnedQty={(origId, itemId) =>
                     posService.getPreviouslyReturnedQty(db, origId, itemId)
                   }
-                  onCreateReturn={(params) => {
+                  onCreateReturn={async (params) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.createReturn({
+                        originalInvoiceId: params.originalInvoice.id,
+                        lines: params.lines,
+                        refundMethod: params.refundMethod,
+                        reason: params.reason,
+                      });
+                      if (res.error || !res.data) {
+                        return { error: res.error || 'تعذر تسجيل المرتجع.' };
+                      }
+                      setDb(res.data.db);
+                      return { returnInvoice: res.data.returnInvoice };
+                    }
                     const res = posService.createReturn(db, {
                       cashier: activeCashier,
                       ...params,
@@ -539,17 +739,35 @@ export default function App() {
                   returns={db.returns}
                   cashMovements={db.cashMovements}
                   activeShift={activeShift}
-                  onAddCashMovement={(type, amount, desc) => {
+                  onAddCashMovement={async (type, amount, desc) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.addCashMovement(type, amount, desc);
+                      if (res.error || !res.data) return { error: res.error || 'تعذر تسجيل الحركة.' };
+                      setDb(res.data.db);
+                      return {};
+                    }
                     const res = posService.addManualCashMovement(db, activeCashier, type, amount, desc);
                     if (!res.error) setDb(res.db);
                     return { error: res.error };
                   }}
-                  onOpenShift={(openingFloat, notes) => {
+                  onOpenShift={async (openingFloat, notes) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.openShift(openingFloat, notes);
+                      if (res.error || !res.data) return { error: res.error || 'تعذر فتح الوردية.' };
+                      setDb(res.data.db);
+                      return {};
+                    }
                     const res = posService.openShift(db, activeCashier, openingFloat, notes);
                     if (!res.error) setDb(res.db);
                     return { error: res.error };
                   }}
-                  onCloseShift={(shiftId, countedCash, notes) => {
+                  onCloseShift={async (shiftId, countedCash, notes) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.closeShift(shiftId, countedCash, notes);
+                      if (res.error || !res.data) return { error: res.error || 'تعذر إغلاق الوردية.' };
+                      setDb(res.data.db);
+                      return {};
+                    }
                     const res = posService.closeShift(db, shiftId, activeCashier, countedCash, notes);
                     if (!res.error) setDb(res.db);
                     return { error: res.error };
@@ -565,18 +783,50 @@ export default function App() {
                   cashiers={db.cashiers}
                   activeCashierId={db.activeCashierId}
                   nextCode={posService.getNextCashierCode(db)}
-                  onSaveCashier={(payload) => {
+                  isSupabaseMode={dbMode === 'supabase'}
+                  onSaveCashier={async (payload) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.createCashier({
+                        name: payload.name,
+                        username: payload.username,
+                        pin: payload.pin,
+                        role: payload.role,
+                        assignedShift: payload.assignedShift,
+                        active: payload.active,
+                      });
+                      if (res.error || !res.data) return { error: res.error || 'تعذر إضافة الكاشير.' };
+                      setDb(res.data.db);
+                      return { cashier: res.data.cashier };
+                    }
                     const res = posService.saveCashier(db, payload);
                     if (!res.error) setDb(res.db);
                     return { cashier: res.cashier, error: res.error };
                   }}
-                  onUpdateCashier={(id, payload) => {
+                  onUpdateCashier={async (id, payload) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.updateCashier(id, payload);
+                      if (res.error || !res.data) return { error: res.error || 'تعذر تحديث الكاشير.' };
+                      setDb(res.data.db);
+                      return {};
+                    }
                     const res = posService.updateCashier(db, id, payload);
                     if (!res.error) setDb(res.db);
                     return { error: res.error };
                   }}
-                  onSwitchActiveCashier={(cashierId) => {
+                  onSwitchActiveCashier={async (cashierId, pin) => {
+                    if (dbMode === 'supabase') {
+                      const target = db.cashiers.find((c) => c.id === cashierId);
+                      if (!target) return { error: 'الحساب غير موجود.' };
+                      const res = await supabaseApi.login(target.username, pin || '');
+                      if (res.error || !res.data) {
+                        return { error: res.error || 'تعذر التبديل لهذا الكاشير.' };
+                      }
+                      setAuthToken(res.data.token);
+                      setDb(res.data.db);
+                      return {};
+                    }
                     setDb(posService.setActiveCashier(db, cashierId));
+                    return {};
                   }}
                   onNotify={notify}
                 />
@@ -587,12 +837,33 @@ export default function App() {
                   rolePermissions={db.rolePermissions}
                   cashiers={db.cashiers}
                   onUpdateRolePermission={(role: CashierRole, key: PermissionKey, value: boolean) => {
+                    if (dbMode === 'supabase') {
+                      supabaseApi.updateRolePermission(role, key, value).then((res) => {
+                        if (res.data?.db) setDb(res.data.db);
+                        else if (res.error) notify('error', res.error);
+                      });
+                      return;
+                    }
                     setDb(posService.updateRolePermission(db, role, key, value));
                   }}
                   onUpdateCashierOverride={(cashierId, key, value) => {
+                    if (dbMode === 'supabase') {
+                      supabaseApi.updateCashierOverride(cashierId, key, value).then((res) => {
+                        if (res.data?.db) setDb(res.data.db);
+                        else if (res.error) notify('error', res.error);
+                      });
+                      return;
+                    }
                     setDb(posService.updateCashierPermissionOverride(db, cashierId, key, value));
                   }}
                   onResetCashierOverrides={(cashierId) => {
+                    if (dbMode === 'supabase') {
+                      supabaseApi.resetCashierOverrides(cashierId).then((res) => {
+                        if (res.data?.db) setDb(res.data.db);
+                        else if (res.error) notify('error', res.error);
+                      });
+                      return;
+                    }
                     setDb(posService.resetCashierOverrides(db, cashierId));
                   }}
                   onNotify={notify}
