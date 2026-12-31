@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import bcrypt from 'bcryptjs';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { createServer as createViteServer } from 'vite';
@@ -54,6 +55,62 @@ if (isSupabaseConfigured) {
   supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
+}
+
+// Hash PIN with bcrypt ($2a$ prefix for full PostgreSQL pgcrypto compatibility)
+async function hashPinForPostgres(pin: string): Promise<string> {
+  const hashed = await bcrypt.hash(pin, 10);
+  return hashed.startsWith('$2b$') ? `$2a$${hashed.slice(4)}` : hashed;
+}
+
+// Verify cashier credentials via bcrypt directly (fallback-safe with verify_cashier_login RPC)
+async function verifyCashierCredentials(
+  sb: SupabaseClient,
+  identifier: string,
+  pin: string
+): Promise<{ row: Record<string, unknown> | null; error?: string }> {
+  const trimmedId = identifier.trim();
+  const safeId = trimmedId.replace(/[,()*%_\\]/g, '');
+  if (!safeId) return { row: null };
+
+  const { data: rows, error } = await sb
+    .from('cashiers')
+    .select('id, code, name, username, pin_hash, role, assigned_shift, active, custom_permissions, created_at')
+    .or(`username.ilike.${safeId},code.ilike.${safeId}`)
+    .limit(5);
+
+  if (!error && Array.isArray(rows) && rows.length > 0) {
+    const lower = trimmedId.toLowerCase();
+    const candidate = rows.find((r) => {
+      const rec = r as Record<string, unknown>;
+      return (
+        String(rec.username || '').toLowerCase() === lower ||
+        String(rec.code || '').toLowerCase() === lower
+      );
+    }) as Record<string, unknown> | undefined;
+    if (!candidate || !candidate.active) return { row: null };
+    const storedHash = typeof candidate.pin_hash === 'string' ? candidate.pin_hash : '';
+    if (!storedHash) return { row: null };
+    // Support standard bcrypt ($2a$/$2b$) directly in Node
+    if (storedHash.startsWith('$2')) {
+      const normalized = storedHash.startsWith('$2a$') ? `$2b$${storedHash.slice(4)}` : storedHash;
+      const ok = (await bcrypt.compare(pin, storedHash)) || (await bcrypt.compare(pin, normalized));
+      if (!ok) return { row: null };
+      return { row: candidate };
+    }
+  }
+
+  // Fallback to PostgreSQL RPC if schema uses a custom hash column or format
+  const { data: rpcData, error: rpcErr } = await sb.rpc('verify_cashier_login', {
+    p_identifier: trimmedId,
+    p_pin: pin,
+  });
+  if (rpcErr) {
+    console.error('[auth] verify fallback rpc error:', rpcErr);
+    return { row: null, error: 'تعذر التحقق من بيانات الدخول.' };
+  }
+  const rpcRow = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  return { row: rpcRow ? (rpcRow as Record<string, unknown>) : null };
 }
 
 // ---------- Session Token Helpers (HMAC-SHA256) ----------
@@ -693,11 +750,7 @@ async function startServer() {
         return;
       }
 
-      const { data, error: loginErr } = await supabase!.rpc('verify_cashier_login', {
-        p_identifier: identifier,
-        p_pin: pin,
-      });
-      const row = Array.isArray(data) ? data[0] : data;
+      const { row, error: loginErr } = await verifyCashierCredentials(supabase!, identifier, pin);
       if (loginErr || !row) {
         res.status(401).json({ error: 'بيانات مدير النظام غير صحيحة أو الحساب موقوف.' });
         return;
@@ -805,17 +858,11 @@ async function startServer() {
         return;
       }
 
-      const { data, error } = await supabase!.rpc('verify_cashier_login', {
-        p_identifier: identifier,
-        p_pin: pin,
-      });
-
+      const { row, error } = await verifyCashierCredentials(supabase!, identifier, pin);
       if (error) {
-        console.error('[login] rpc error:', error);
-        res.status(500).json({ error: 'تعذر التحقق من بيانات الدخول.' });
+        res.status(500).json({ error });
         return;
       }
-      const row = Array.isArray(data) ? data[0] : data;
       if (!row) {
         res.status(401).json({ error: 'بيانات الدخول غير صحيحة أو الحساب موقوف.' });
         return;
@@ -1470,23 +1517,52 @@ async function startServer() {
         res.status(400).json({ error: 'جميع بيانات الكاشير الأساسية مطلوبة.' });
         return;
       }
-      const { error } = await supabase!.rpc('create_cashier_with_pin', {
-        p_name: name,
-        p_username: username,
-        p_pin: pin,
-        p_role: role,
-        p_assigned_shift: assignedShift,
-        p_active: active,
+      const pinHash = await hashPinForPostgres(pin);
+      let insertErr: { code?: string; message?: string } | null = null;
+
+      // Insert directly with bcrypt pin_hash (atomic, no extra RPC required)
+      const directRes = await supabase!.from('cashiers').insert({
+        name,
+        username,
+        pin_hash: pinHash,
+        role,
+        assigned_shift: assignedShift,
+        active,
       });
-      if (error) {
+      insertErr = directRes.error;
+
+      // If table has no default sequence for code, compute next Cxx code and retry once
+      if (insertErr && insertErr.code === '23502' && /code/i.test(insertErr.message || '')) {
+        const { data: existingCodes } = await supabase!.from('cashiers').select('code');
+        let maxNum = 0;
+        for (const r of existingCodes || []) {
+          const m = /(\d+)/.exec(String((r as { code?: string }).code || ''));
+          if (m) maxNum = Math.max(maxNum, Number(m[1]));
+        }
+        const nextCode = `C${String(maxNum + 1).padStart(2, '0')}`;
+        const retryRes = await supabase!.from('cashiers').insert({
+          code: nextCode,
+          name,
+          username,
+          pin_hash: pinHash,
+          role,
+          assigned_shift: assignedShift,
+          active,
+        });
+        insertErr = retryRes.error;
+      }
+
+      if (insertErr) {
+        console.error('[cashiers.create] error:', insertErr);
         res.status(400).json({
           error:
-            error.code === '23505'
+            insertErr.code === '23505'
               ? 'اسم المستخدم مستخدم بالفعل.'
-              : 'تعذر إضافة الكاشير. تأكد من تشغيل دالة create_cashier_with_pin في Supabase.',
+              : 'تعذر إضافة الكاشير. تأكد من صحة البيانات.',
         });
         return;
       }
+
       const db = await fetchFullDatabase(supabase!, req.cashier!.id);
       const created = db.cashiers.find((c) => c.username.toLowerCase() === username.toLowerCase());
       res.json({ db, cashier: created });
@@ -1501,32 +1577,44 @@ async function startServer() {
     try {
       const id = String(req.params.id);
       const patch: Record<string, unknown> = {};
-      if (typeof req.body?.name === 'string') patch.name = req.body.name.trim();
-      if (typeof req.body?.username === 'string') patch.username = req.body.username.trim();
+      if (typeof req.body?.name === 'string') {
+        const trimmed = req.body.name.trim();
+        if (!trimmed) {
+          res.status(400).json({ error: 'اسم الكاشير مطلوب.' });
+          return;
+        }
+        patch.name = trimmed;
+      }
+      if (typeof req.body?.username === 'string') {
+        const trimmed = req.body.username.trim();
+        if (!trimmed) {
+          res.status(400).json({ error: 'اسم المستخدم مطلوب.' });
+          return;
+        }
+        patch.username = trimmed;
+      }
       if (['admin', 'supervisor', 'cashier'].includes(req.body?.role)) patch.role = req.body.role;
       if (typeof req.body?.assignedShift === 'string') patch.assigned_shift = req.body.assignedShift.trim();
       if (typeof req.body?.active === 'boolean') patch.active = req.body.active;
 
+      if (typeof req.body?.pin === 'string' && req.body.pin.trim()) {
+        patch.pin_hash = await hashPinForPostgres(req.body.pin.trim());
+      }
+
       if (Object.keys(patch).length > 0) {
         const { error } = await supabase!.from('cashiers').update(patch).eq('id', id);
         if (error) {
-          res.status(400).json({ error: 'تعذر تحديث بيانات الكاشير.' });
-          return;
-        }
-      }
-      if (typeof req.body?.pin === 'string' && req.body.pin.trim()) {
-        const { error: pinErr } = await supabase!.rpc('update_cashier_pin', {
-          p_id: id,
-          p_pin: req.body.pin.trim(),
-        });
-        if (pinErr) {
-          console.error('[cashiers.updatePin] rpc error:', pinErr);
+          console.error('[cashiers.update] db error:', error);
           res.status(400).json({
-            error: 'تعذر تحديث الرقم السري. تأكد من تشغيل دالة update_cashier_pin في Supabase.',
+            error:
+              error.code === '23505'
+                ? 'اسم المستخدم مستخدم بالفعل لحساب آخر.'
+                : 'تعذر تحديث بيانات الكاشير.',
           });
           return;
         }
       }
+
       const db = await fetchFullDatabase(supabase!, req.cashier!.id);
       res.json({ db });
     } catch (err) {

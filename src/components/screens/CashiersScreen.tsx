@@ -100,10 +100,14 @@ export function CashiersScreen({
       onNotify('info', 'اختر حساب كاشير من الجدول لتعديله.');
       return;
     }
+    if (!name.trim() || !username.trim()) {
+      onNotify('error', 'الاسم الكامل واسم المستخدم مطلوبان.');
+      return;
+    }
     const payload: Partial<Omit<Cashier, 'id' | 'createdAt'>> = {
       code,
-      name,
-      username,
+      name: name.trim(),
+      username: username.trim(),
       role,
       assignedShift,
       active,
@@ -114,7 +118,8 @@ export function CashiersScreen({
       onNotify('error', res.error);
       return;
     }
-    onNotify('success', `تم تحديث بيانات الكاشير "${name}".`);
+    if (isSupabaseMode) setPin('');
+    onNotify('success', `تم تحديث بيانات الكاشير "${name.trim()}".`);
   };
 
   const handleToggleStatus = async (c: Cashier) => {
@@ -209,7 +214,7 @@ export function CashiersScreen({
               type="text"
               value={pin}
               onChange={(e) => setPin(e.target.value)}
-              placeholder="1234"
+              placeholder={isSupabaseMode && selectedId ? 'اتركه فارغاً للإبقاء على الحالي' : '1234'}
               className="w-full h-10 px-3 rounded-lg bg-zinc-50 dark:bg-[#11141A] border border-zinc-300 dark:border-zinc-700 text-sm font-mono text-zinc-900 dark:text-zinc-100"
             />
           </div>
