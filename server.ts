@@ -12,7 +12,13 @@ import {
   calculateShiftVariance,
   roundMoney,
 } from './src/services/posMath.ts';
-import { parseLicenseText, type LicenseStatus } from './src/utils/licenseParser.ts';
+import {
+  evaluateLicenseDates,
+  maskLicenseKey,
+  parseLicenseText,
+  type LicenseHistoryEntry,
+  type LicenseStatus,
+} from './src/utils/licenseParser.ts';
 import type {
   Cashier,
   CashierRole,
@@ -357,27 +363,163 @@ interface AuthedRequest extends Request {
 }
 
 const LICENSE_FILE_PATH = path.resolve(__dirname, 'license.txt');
+const MAX_LICENSE_CONTENT_CHARS = 64 * 1024;
 
-function readLicenseStatus(): LicenseStatus {
+function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  return (
+    err.code === '42P01' ||
+    err.code === 'PGRST205' ||
+    (typeof err.message === 'string' && /app_licenses/i.test(err.message) && /not found|does not exist/i.test(err.message))
+  );
+}
+
+function mapLicenseHistoryRow(row: Record<string, unknown>): LicenseHistoryEntry {
+  return {
+    id: String(row.id),
+    licenseKey: String(row.license_key),
+    customerName: row.customer_name ? String(row.customer_name) : undefined,
+    startDate: row.start_date ? String(row.start_date).slice(0, 10) : undefined,
+    expiresAt: String(row.expires_at).slice(0, 10),
+    fileName: row.file_name ? String(row.file_name) : undefined,
+    active: Boolean(row.active),
+    activatedBy: row.activated_by_name ? String(row.activated_by_name) : undefined,
+    activatedAt: String(row.activated_at),
+  };
+}
+
+function readLicenseFileStatus(): LicenseStatus {
   try {
     if (!fs.existsSync(LICENSE_FILE_PATH)) {
-      return parseLicenseText(null);
+      return parseLicenseText(null, new Date(), 'file');
     }
     const content = fs.readFileSync(LICENSE_FILE_PATH, 'utf8');
-    return parseLicenseText(content, new Date());
+    return parseLicenseText(content, new Date(), 'file');
   } catch (err) {
-    console.error('[license] read error:', err);
-    return parseLicenseText(null);
+    console.error('[license] file read error:', err);
+    return parseLicenseText(null, new Date(), 'file');
   }
 }
 
-function requireValidLicense(_req: Request, res: Response, next: NextFunction): void {
-  const license = readLicenseStatus();
+async function readActiveLicense(): Promise<{ license: LicenseStatus; tableReady: boolean }> {
+  if (supabase) {
+    try {
+      const { data: row, error } = await supabase
+        .from('app_licenses')
+        .select('id, license_key, customer_name, start_date, expires_at, file_name, active, activated_by_name, activated_at')
+        .eq('active', true)
+        .order('activated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (error) {
+        if (isMissingTableError(error)) {
+          return { license: readLicenseFileStatus(), tableReady: false };
+        }
+        console.error('[license] db read error:', error);
+        return { license: readLicenseFileStatus(), tableReady: true };
+      }
+
+      if (row) {
+        const status = evaluateLicenseDates({
+          expiresAt: String(row.expires_at).slice(0, 10),
+          startDate: row.start_date ? String(row.start_date).slice(0, 10) : null,
+          licenseKey: String(row.license_key),
+          customerNote: row.customer_name ? String(row.customer_name) : undefined,
+          source: 'database',
+          activatedAt: String(row.activated_at),
+          activatedBy: row.activated_by_name ? String(row.activated_by_name) : undefined,
+          now: new Date(),
+        });
+        return { license: status, tableReady: true };
+      }
+
+      return { license: readLicenseFileStatus(), tableReady: true };
+    } catch (err) {
+      console.error('[license] db read exception:', err);
+      return { license: readLicenseFileStatus(), tableReady: true };
+    }
+  }
+  return { license: readLicenseFileStatus(), tableReady: false };
+}
+
+async function fetchLicenseHistory(): Promise<{ history: LicenseHistoryEntry[]; tableReady: boolean }> {
+  if (!supabase) return { history: [], tableReady: false };
+  const { data, error } = await supabase
+    .from('app_licenses')
+    .select('id, license_key, customer_name, start_date, expires_at, file_name, active, activated_by_name, activated_at')
+    .order('activated_at', { ascending: false })
+    .limit(25);
+  if (error) {
+    if (isMissingTableError(error)) return { history: [], tableReady: false };
+    console.error('[license] history error:', error);
+    return { history: [], tableReady: true };
+  }
+  return {
+    history: ((data || []) as Record<string, unknown>[]).map(mapLicenseHistoryRow),
+    tableReady: true,
+  };
+}
+
+async function saveLicenseToDatabase(params: {
+  parsed: LicenseStatus;
+  fileName: string;
+  rawContent: string;
+  activatedById: string | null;
+  activatedByName: string;
+}): Promise<{ error?: string; tableMissing?: boolean }> {
+  if (!supabase) return { error: 'قاعدة بيانات Supabase غير مهيأة.' };
+  const { error: deactErr } = await supabase
+    .from('app_licenses')
+    .update({ active: false })
+    .eq('active', true);
+
+  if (deactErr && isMissingTableError(deactErr)) {
+    return {
+      error: 'جدول app_licenses غير موجود بعد في قاعدة بيانات Supabase. يرجى تشغيل كود SQL الخاص بالجدول أولاً.',
+      tableMissing: true,
+    };
+  }
+
+  const { error: insErr } = await supabase.from('app_licenses').insert({
+    license_key: params.parsed.licenseKey!,
+    customer_name: params.parsed.customerNote || null,
+    start_date: params.parsed.startDate || null,
+    expires_at: params.parsed.expiresAt!,
+    file_name: params.fileName.slice(0, 120),
+    raw_content: params.rawContent.slice(0, MAX_LICENSE_CONTENT_CHARS),
+    active: true,
+    activated_by_id: params.activatedById,
+    activated_by_name: params.activatedByName,
+  });
+
+  if (insErr) {
+    if (isMissingTableError(insErr)) {
+      return {
+        error: 'جدول app_licenses غير موجود بعد في قاعدة بيانات Supabase. يرجى تشغيل كود SQL الخاص بالجدول أولاً.',
+        tableMissing: true,
+      };
+    }
+    console.error('[license] insert error:', insErr);
+    return { error: 'تعذر حفظ مفتاح الترخيص في قاعدة البيانات.' };
+  }
+  return {};
+}
+
+function maskPublicLicense(license: LicenseStatus): LicenseStatus {
+  return {
+    ...license,
+    licenseKey: maskLicenseKey(license.licenseKey),
+  };
+}
+
+async function requireValidLicense(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  const { license } = await readActiveLicense();
   if (!license.valid) {
     res.status(403).json({
       error: license.message,
       licenseExpired: true,
-      license,
+      license: maskPublicLicense(license),
     });
     return;
   }
@@ -392,15 +534,22 @@ function requireSupabase(_req: Request, res: Response, next: NextFunction): void
   next();
 }
 
-async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
-  const license = readLicenseStatus();
-  if (!license.valid) {
-    res.status(403).json({
-      error: license.message,
-      licenseExpired: true,
-      license,
-    });
-    return;
+async function requireAuthInternal(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction,
+  skipLicenseCheck: boolean
+): Promise<void> {
+  if (!skipLicenseCheck) {
+    const { license } = await readActiveLicense();
+    if (!license.valid) {
+      res.status(403).json({
+        error: license.message,
+        licenseExpired: true,
+        license: maskPublicLicense(license),
+      });
+      return;
+    }
   }
   if (!supabase) {
     res.status(503).json({ error: 'قاعدة بيانات Supabase غير مهيأة بعد.' });
@@ -454,6 +603,14 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   }
 }
 
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  await requireAuthInternal(req, res, next, false);
+}
+
+async function requireAuthAllowExpired(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  await requireAuthInternal(req, res, next, true);
+}
+
 function checkPermission(req: AuthedRequest, res: Response, key: PermissionKey): boolean {
   if (!req.permissions?.[key]) {
     res.status(403).json({ error: 'ليس لديك صلاحية تنفيذ هذا الإجراء.' });
@@ -468,11 +625,12 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
-  // Public connection status + license status (never exposes keys, URLs, or user lists)
+  // Public connection status + masked license status (never exposes keys, URLs, or user lists)
   app.get('/api/status', async (_req, res) => {
-    const license = readLicenseStatus();
+    const { license } = await readActiveLicense();
+    const publicLicense = maskPublicLicense(license);
     if (!supabase) {
-      res.json({ configured: false, mode: 'local', license });
+      res.json({ configured: false, mode: 'local', license: publicLicense });
       return;
     }
     try {
@@ -486,7 +644,7 @@ async function startServer() {
         res.status(503).json({
           configured: true,
           mode: 'supabase',
-          license,
+          license: publicLicense,
           error: 'تعذر الاتصال بقاعدة بيانات Supabase أو أن الجداول لم يتم إنشاؤها بعد.',
         });
         return;
@@ -494,7 +652,7 @@ async function startServer() {
       res.json({
         configured: true,
         mode: 'supabase',
-        license,
+        license: publicLicense,
         restaurant: mapRestaurant((settings as Record<string, unknown>) || null),
       });
     } catch (err) {
@@ -502,9 +660,138 @@ async function startServer() {
       res.status(503).json({
         configured: true,
         mode: 'supabase',
-        license,
+        license: publicLicense,
         error: 'تعذر الاتصال بقاعدة بيانات Supabase.',
       });
+    }
+  });
+
+  // Reactivate an expired license from the lock screen (requires admin credentials in Supabase mode)
+  app.post('/api/license/reactivate', requireSupabase, async (req, res) => {
+    try {
+      const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
+      const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'license.txt';
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+
+      if (!identifier || !pin) {
+        res.status(400).json({ error: 'يرجى إدخال اسم المستخدم والرقم السري لمدير النظام.' });
+        return;
+      }
+      if (!content || content.length > MAX_LICENSE_CONTENT_CHARS) {
+        res.status(400).json({ error: 'محتوى ملف الترخيص غير صالح أو يتجاوز الحجم المسموح.' });
+        return;
+      }
+
+      const parsed = parseLicenseText(content, new Date(), 'database');
+      if (!parsed.valid) {
+        res.status(400).json({ error: parsed.message });
+        return;
+      }
+      if (!parsed.licenseKey || parsed.licenseKey.trim().length < 4) {
+        res.status(400).json({ error: 'يجب أن يحتوي الملف على مفتاح ترخيص صالح (KEY=...).' });
+        return;
+      }
+
+      const { data, error: loginErr } = await supabase!.rpc('verify_cashier_login', {
+        p_identifier: identifier,
+        p_pin: pin,
+      });
+      const row = Array.isArray(data) ? data[0] : data;
+      if (loginErr || !row) {
+        res.status(401).json({ error: 'بيانات مدير النظام غير صحيحة أو الحساب موقوف.' });
+        return;
+      }
+      if (row.role !== 'admin') {
+        res.status(403).json({ error: 'تجديد الترخيص متاح فقط لمدير النظام.' });
+        return;
+      }
+
+      const saveRes = await saveLicenseToDatabase({
+        parsed,
+        fileName,
+        rawContent: content,
+        activatedById: String(row.id),
+        activatedByName: String(row.name),
+      });
+      if (saveRes.error) {
+        res.status(400).json({ error: saveRes.error, tableMissing: saveRes.tableMissing });
+        return;
+      }
+
+      const { license } = await readActiveLicense();
+      res.json({ license: maskPublicLicense(license) });
+    } catch (err) {
+      console.error('[license.reactivate] error:', err);
+      res.status(500).json({ error: 'حدث خطأ أثناء تفعيل ملف الترخيص.' });
+    }
+  });
+
+  // Internal License Management (authenticated admin / tab_permissions)
+  app.get('/api/pos/license', requireAuthAllowExpired, async (req: AuthedRequest, res) => {
+    if (req.cashier?.role !== 'admin' && !req.permissions?.tab_permissions) {
+      res.status(403).json({ error: 'ليس لديك صلاحية عرض إدارة التراخيص.' });
+      return;
+    }
+    try {
+      const [{ license, tableReady }, historyRes] = await Promise.all([
+        readActiveLicense(),
+        fetchLicenseHistory(),
+      ]);
+      res.json({
+        license,
+        history: historyRes.history,
+        tableReady: tableReady && historyRes.tableReady,
+      });
+    } catch (err) {
+      console.error('[license.get] error:', err);
+      res.status(500).json({ error: 'تعذر تحميل بيانات الترخيص.' });
+    }
+  });
+
+  app.post('/api/pos/license/activate', requireAuthAllowExpired, async (req: AuthedRequest, res) => {
+    if (req.cashier?.role !== 'admin' && !req.permissions?.tab_permissions) {
+      res.status(403).json({ error: 'ليس لديك صلاحية تفعيل التراخيص.' });
+      return;
+    }
+    try {
+      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'license.txt';
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      if (!content || content.length > MAX_LICENSE_CONTENT_CHARS) {
+        res.status(400).json({ error: 'محتوى ملف الترخيص غير صالح أو يتجاوز 64 كيلوبايت.' });
+        return;
+      }
+
+      const parsed = parseLicenseText(content, new Date(), 'database');
+      if (!parsed.valid) {
+        res.status(400).json({ error: parsed.message });
+        return;
+      }
+      if (!parsed.licenseKey || parsed.licenseKey.trim().length < 4) {
+        res.status(400).json({ error: 'يجب أن يحتوي ملف الترخيص على مفتاح صالح (KEY=...).' });
+        return;
+      }
+
+      const saveRes = await saveLicenseToDatabase({
+        parsed,
+        fileName,
+        rawContent: content,
+        activatedById: req.cashier!.id,
+        activatedByName: req.cashier!.name,
+      });
+      if (saveRes.error) {
+        res.status(400).json({ error: saveRes.error, tableMissing: saveRes.tableMissing });
+        return;
+      }
+
+      const [{ license }, { history }] = await Promise.all([
+        readActiveLicense(),
+        fetchLicenseHistory(),
+      ]);
+      res.json({ license, history });
+    } catch (err) {
+      console.error('[license.activate] error:', err);
+      res.status(500).json({ error: 'حدث خطأ أثناء حفظ مفتاح الترخيص في قاعدة البيانات.' });
     }
   });
 

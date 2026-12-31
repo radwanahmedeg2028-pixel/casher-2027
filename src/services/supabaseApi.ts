@@ -15,7 +15,7 @@ import type {
   SalesInvoice,
 } from '../types/pos';
 
-import type { LicenseStatus } from '../utils/licenseParser';
+import type { LicenseHistoryEntry, LicenseStatus } from '../utils/licenseParser';
 
 // Session token stays strictly in React/JS memory — never persisted to localStorage
 let inMemoryToken: string | null = null;
@@ -222,5 +222,30 @@ export const supabaseApi = {
   recordBackupLog: () =>
     request<{ db: PosDatabase }>('/api/pos/backup-log', {
       method: 'POST',
+    }),
+
+  getLicenseDetails: () =>
+    request<{ license: LicenseStatus; history: LicenseHistoryEntry[]; tableReady: boolean }>(
+      '/api/pos/license'
+    ),
+
+  activateLicense: (fileName: string, content: string) =>
+    request<{ license: LicenseStatus; history: LicenseHistoryEntry[]; tableMissing?: boolean }>(
+      '/api/pos/license/activate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ fileName, content }),
+      }
+    ),
+
+  reactivateLicense: (payload: {
+    identifier: string;
+    pin: string;
+    fileName: string;
+    content: string;
+  }) =>
+    request<{ license: LicenseStatus }>('/api/license/reactivate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };

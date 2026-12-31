@@ -21,6 +21,7 @@ import {
   X,
   Lock,
   LogOut,
+  KeyRound,
 } from 'lucide-react';
 import {
   ROLE_LABELS,
@@ -36,10 +37,15 @@ import {
 import { BACKDROP_DARK_URL, BACKDROP_LIGHT_URL } from './data/seedData';
 import { posService } from './services/posService';
 import { setAuthToken, setOnLicenseInvalid, supabaseApi } from './services/supabaseApi';
-import type { LicenseStatus } from './utils/licenseParser';
+import {
+  parseLicenseText,
+  type LicenseHistoryEntry,
+  type LicenseStatus,
+} from './utils/licenseParser';
 import { formatDateOnly, formatTimeOnly } from './utils/format';
 import { LoginScreen } from './components/screens/LoginScreen';
 import { LicenseExpiredScreen } from './components/screens/LicenseExpiredScreen';
+import { LicenseScreen } from './components/screens/LicenseScreen';
 import { CategoriesScreen } from './components/screens/CategoriesScreen';
 import { ItemsScreen } from './components/screens/ItemsScreen';
 import { SalesScreen } from './components/screens/SalesScreen';
@@ -55,6 +61,8 @@ export default function App() {
   const [db, setDb] = useState<PosDatabase>(() => posService.loadDatabase());
   const [dbMode, setDbMode] = useState<'supabase' | 'local'>('local');
   const [license, setLicense] = useState<LicenseStatus | null>(null);
+  const [licenseHistory, setLicenseHistory] = useState<LicenseHistoryEntry[]>([]);
+  const [licenseTableMissing, setLicenseTableMissing] = useState<boolean>(false);
   const [serverConnectionError, setServerConnectionError] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() => posService.getTheme());
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
@@ -142,6 +150,40 @@ export default function App() {
 
   const activeShift = useMemo(() => posService.getActiveShift(db), [db]);
 
+  const canManageLicense = activeCashier?.role === 'admin' || permissions.tab_permissions;
+
+  const loadLicenseDetails = useCallback(async () => {
+    if (dbMode === 'supabase') {
+      if (!isAuthenticated || !canManageLicense) return;
+      const res = await supabaseApi.getLicenseDetails();
+      if (res.data) {
+        setLicense(res.data.license);
+        setLicenseHistory(res.data.history || []);
+        setLicenseTableMissing(!res.data.tableReady);
+      }
+      return;
+    }
+    try {
+      const raw = localStorage.getItem('alradwan_pos_license_v1');
+      if (raw) {
+        const stored = JSON.parse(raw) as { history?: LicenseHistoryEntry[]; current?: string };
+        setLicenseHistory(Array.isArray(stored.history) ? stored.history : []);
+        if (stored.current) {
+          const parsed = parseLicenseText(stored.current, new Date(), 'local');
+          setLicense(parsed);
+        }
+      }
+    } catch {
+      // ignore malformed local storage
+    }
+  }, [dbMode, isAuthenticated, canManageLicense]);
+
+  useEffect(() => {
+    if (activeTab === 'license' && isAuthenticated && canManageLicense) {
+      loadLicenseDetails();
+    }
+  }, [activeTab, isAuthenticated, canManageLicense, loadLicenseDetails]);
+
   // Ensure active tab is permitted after role switch / permission edits
   useEffect(() => {
     const tabAllowed: Record<NavTab, boolean> = {
@@ -152,10 +194,11 @@ export default function App() {
       reports: permissions.tab_reports,
       cashiers: permissions.tab_cashiers,
       permissions: permissions.tab_permissions,
+      license: canManageLicense,
     };
     if (!tabAllowed[activeTab]) {
       const firstAllowed = (
-        ['sales', 'categories', 'items', 'returns', 'reports', 'cashiers', 'permissions'] as NavTab[]
+        ['sales', 'categories', 'items', 'returns', 'reports', 'cashiers', 'permissions', 'license'] as NavTab[]
       ).find((t) => tabAllowed[t]);
       if (firstAllowed) setActiveTab(firstAllowed);
     }
@@ -170,7 +213,7 @@ export default function App() {
         if (firstSub) setReportSubTab(firstSub);
       }
     }
-  }, [permissions, activeTab, reportSubTab]);
+  }, [permissions, canManageLicense, activeTab, reportSubTab]);
 
   // Nav config matching exact requested Arabic labels
   const navItems: { id: NavTab; label: string; icon: typeof PackagePlus; allowed: boolean }[] = [
@@ -181,6 +224,7 @@ export default function App() {
     { id: 'reports', label: 'التقارير', icon: BarChart3, allowed: permissions.tab_reports },
     { id: 'cashiers', label: 'تسجيل كاشير', icon: Users, allowed: permissions.tab_cashiers },
     { id: 'permissions', label: 'تحديد الصلاحيات', icon: ShieldCheck, allowed: permissions.tab_permissions },
+    { id: 'license', label: 'الترخيص والصلاحية', icon: KeyRound, allowed: canManageLicense },
   ];
 
   const reportSubs: { id: ReportSubTab; label: string; allowed: boolean }[] = [
@@ -255,6 +299,37 @@ export default function App() {
 
   const activeScreenAllowed = navItems.find((n) => n.id === activeTab)?.allowed ?? false;
 
+  const activateLicenseLocal = (fileName: string, content: string) => {
+    const parsed = parseLicenseText(content, new Date(), 'local');
+    if (!parsed.valid) return { error: parsed.message };
+    if (!parsed.licenseKey || parsed.licenseKey.trim().length < 4) {
+      return { error: 'يجب أن يحتوي ملف الترخيص على مفتاح صالح (KEY=...).' };
+    }
+    const entry: LicenseHistoryEntry = {
+      id: `lic-${Date.now()}`,
+      licenseKey: parsed.licenseKey,
+      customerName: parsed.customerNote,
+      startDate: parsed.startDate || undefined,
+      expiresAt: parsed.expiresAt!,
+      fileName,
+      active: true,
+      activatedBy: activeCashier?.name || 'المدير',
+      activatedAt: new Date().toISOString(),
+    };
+    const nextHistory = [entry, ...licenseHistory.map((h) => ({ ...h, active: false }))].slice(0, 25);
+    try {
+      localStorage.setItem(
+        'alradwan_pos_license_v1',
+        JSON.stringify({ current: content, history: nextHistory })
+      );
+    } catch {
+      // ignore quota error
+    }
+    setLicense(parsed);
+    setLicenseHistory(nextHistory);
+    return { license: parsed, history: nextHistory };
+  };
+
   if (license && !license.valid) {
     return (
       <>
@@ -262,8 +337,24 @@ export default function App() {
           license={license}
           restaurant={db.restaurant}
           theme={theme}
+          dbMode={dbMode}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
           onRecheck={fetchServerStatus}
+          onReactivate={async ({ identifier, pin, fileName, content }) => {
+            if (dbMode === 'supabase') {
+              const res = await supabaseApi.reactivateLicense({ identifier, pin, fileName, content });
+              if (res.error || !res.data) {
+                return { error: res.error || 'تعذر تفعيل الترخيص.' };
+              }
+              setLicense(res.data.license);
+              notify('success', 'تم حفظ المفتاح وتجديد صلاحية البرنامج بنجاح.');
+              return {};
+            }
+            const res = activateLicenseLocal(fileName, content);
+            if (res.error) return { error: res.error };
+            notify('success', 'تم حفظ المفتاح وتجديد صلاحية البرنامج بنجاح.');
+            return {};
+          }}
         />
         <Toast toast={toast} onDismiss={() => setToast(null)} />
       </>
@@ -866,6 +957,32 @@ export default function App() {
                     }
                     setDb(posService.resetCashierOverrides(db, cashierId));
                   }}
+                  onNotify={notify}
+                />
+              )}
+
+              {activeTab === 'license' && (
+                <LicenseScreen
+                  license={license}
+                  history={licenseHistory}
+                  restaurant={db.restaurant}
+                  dbMode={dbMode}
+                  tableMissing={licenseTableMissing}
+                  onActivateLicense={async (fileName, content) => {
+                    if (dbMode === 'supabase') {
+                      const res = await supabaseApi.activateLicense(fileName, content);
+                      if (res.error || !res.data) {
+                        if (res.data?.tableMissing) setLicenseTableMissing(true);
+                        return { error: res.error || 'تعذر حفظ مفتاح الترخيص.' };
+                      }
+                      setLicense(res.data.license);
+                      setLicenseHistory(res.data.history || []);
+                      setLicenseTableMissing(false);
+                      return { license: res.data.license, history: res.data.history };
+                    }
+                    return activateLicenseLocal(fileName, content);
+                  }}
+                  onRefreshLicense={loadLicenseDetails}
                   onNotify={notify}
                 />
               )}

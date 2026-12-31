@@ -7,7 +7,8 @@ export type NavTab =
   | 'returns'
   | 'reports'
   | 'cashiers'
-  | 'permissions';
+  | 'permissions'
+  | 'license';
 
 export type ReportSubTab = 'cash' | 'shifts' | 'sales';
 
